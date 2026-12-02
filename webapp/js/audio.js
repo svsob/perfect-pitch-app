@@ -1,5 +1,5 @@
 // Piano samples (FluidR3, MIT) through Web Audio, and the pitchless noise played before each test note.
-import { NOTE_IDS, SAMPLE_FILE } from './plan.js?v=8';
+import { NOTE_IDS, SAMPLE_FILE } from './plan.js?v=10';
 
 export class Audio {
   constructor(base = 'sounds/') {
@@ -10,6 +10,7 @@ export class Audio {
     this.noise = null;
     this.playing = [];
     this.hash = '';
+    this.noteGain = {}; // per note: the samples are quiet (peaks about -21 dBFS) and E/F softer than the rest
   }
 
   /** Must be called from a user gesture (tap). Everything before the first await runs inside the gesture. */
@@ -22,8 +23,15 @@ export class Audio {
       const AC = window.AudioContext || window.webkitAudioContext;
       this.ctx = new AC();
       this.master = this.ctx.createGain();
-      this.master.gain.value = 0.9;
-      this.master.connect(this.ctx.destination);
+      this.master.gain.value = 1.0;
+      // safety limiter: nothing can clip on loud phone speakers
+      this.limiter = this.ctx.createDynamicsCompressor();
+      this.limiter.threshold.value = -3;
+      this.limiter.knee.value = 0;
+      this.limiter.ratio.value = 20;
+      this.limiter.attack.value = 0.002;
+      this.limiter.release.value = 0.1;
+      this.master.connect(this.limiter).connect(this.ctx.destination);
       document.addEventListener('visibilitychange', () => { if (!document.hidden) this.wake(); });
     }
     const b = this.ctx.createBuffer(1, 1, 22050); // a silent blip, inside the gesture
@@ -70,21 +78,29 @@ export class Audio {
       if (!res.ok) throw new Error(`sound ${n}: ${res.status}`);
       const arr = await res.arrayBuffer();
       raw[n] = arr.slice(0);
-      this.buffers[n] = await new Promise((ok, fail) => this.ctx.decodeAudioData(arr, ok, fail));
+      this.buffers[n] = toMono(this.ctx, await new Promise((ok, fail) => this.ctx.decodeAudioData(arr, ok, fail)));
       done += 1;
       onProgress?.(done / NOTE_IDS.length);
     }));
     if (!this.noise) this.noise = makeNoise(this.ctx, 2.5);
-    // noise at about the loudness of the notes (it used to be much louder): RMS of the first 1.5 s of each sample
-    const rms = NOTE_IDS.map((n) => {
+    // Loudness: the notes play in mono (the same on headphones and on a phone speaker) and every note is brought
+    // to the same level: RMS of its first 1.5 s = TARGET_RMS (about -18 dBFS), never above PEAK_MAX.
+    // The files are quiet (peaks about -21 dBFS) and E/F are about 6 dB softer in mono; Android was too quiet.
+    for (const n of NOTE_IDS) {
       const d = this.buffers[n].getChannelData(0);
       const len = Math.min(d.length, Math.floor(this.buffers[n].sampleRate * 1.5));
       let sum = 0;
-      for (let i = 0; i < len; i++) sum += d[i] * d[i];
-      return Math.sqrt(sum / len);
-    });
-    const noteRms = rms.reduce((a, b) => a + b, 0) / rms.length;
-    this.noiseGain = Math.min(0.06, Math.max(0.003, (0.6 * noteRms) / 0.33)); // 0.33 = RMS of the filtered noise
+      let peak = 0;
+      for (let i = 0; i < d.length; i++) {
+        const x = Math.abs(d[i]);
+        if (x > peak) peak = x;
+        if (i < len) sum += d[i] * d[i];
+      }
+      const rms = Math.sqrt(sum / len) || TARGET_RMS;
+      this.noteGain[n] = Math.min(TARGET_RMS / rms, PEAK_MAX / (peak || 1), 40);
+    }
+    // noise at a bit below the loudness of the notes (it used to be much louder)
+    this.noiseGain = (0.6 * TARGET_RMS) / 0.33; // 0.33 = RMS of the filtered noise
     if (!this.hash && Object.keys(raw).length === NOTE_IDS.length) {
       try {
         const parts = NOTE_IDS.map((n) => new Uint8Array(raw[n]));
@@ -126,9 +142,10 @@ export class Audio {
     const src = ctx.createBufferSource();
     src.buffer = this.buffers[note];
     const g = ctx.createGain();
+    const level = this.noteGain[note] || 1;
     g.gain.setValueAtTime(0, t0);
-    g.gain.linearRampToValueAtTime(1, t0 + 0.008);
-    g.gain.setValueAtTime(1, t0 + dur - 0.15);
+    g.gain.linearRampToValueAtTime(level, t0 + 0.008);
+    g.gain.setValueAtTime(level, t0 + dur - 0.15);
     g.gain.linearRampToValueAtTime(0, t0 + dur);
     src.connect(g).connect(this.master);
     src.start(t0);
@@ -161,6 +178,23 @@ export class Audio {
     return performance.now() + (t0 - ctx.currentTime + len) * 1000;
   }
 }
+
+const TARGET_RMS = 0.126; // about -18 dBFS
+
+/** Left + right averaged into one channel. */
+function toMono(ctx, buf) {
+  if (buf.numberOfChannels === 1) return buf;
+  const out = ctx.createBuffer(1, buf.length, buf.sampleRate);
+  const o = out.getChannelData(0);
+  const chans = Array.from({ length: buf.numberOfChannels }, (_, c) => buf.getChannelData(c));
+  for (let i = 0; i < buf.length; i++) {
+    let s = 0;
+    for (const d of chans) s += d[i];
+    o[i] = s / chans.length;
+  }
+  return out;
+}
+const PEAK_MAX = 0.9;
 
 function makeNoise(ctx, seconds) {
   const n = Math.floor(ctx.sampleRate * seconds);

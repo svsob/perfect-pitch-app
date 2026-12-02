@@ -1,8 +1,8 @@
 // Perfect Pitch Mini App (Projektový dizajn): daily training with all seven notes, then a 28-task test.
 // The bot puts the plan into the link; the app plays it and returns the data with Telegram.WebApp.sendData.
-import { Audio } from './audio.js?v=8';
-import { COLORS, NOTE_IDS, buildPayload, decodePlan, packState, testEntry } from './plan.js?v=8';
-import { makeT, noteName } from './i18n.js?v=8';
+import { Audio } from './audio.js?v=10';
+import { COLORS, NOTE_IDS, buildPayload, decodePlan, packState, testEntry } from './plan.js?v=10';
+import { makeT, noteName } from './i18n.js?v=10';
 
 const tg = window.Telegram?.WebApp;
 // Launched from the chat's reply-keyboard button Telegram may pass no initData, so also trust the platform.
