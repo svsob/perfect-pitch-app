@@ -1,8 +1,8 @@
 // Perfect Pitch Mini App (Projektový dizajn): daily training with all seven notes, then a 28-task test.
 // The bot puts the plan into the link; the app plays it and returns the data with Telegram.WebApp.sendData.
-import { Audio } from './audio.js?v=10';
-import { COLORS, NOTE_IDS, buildPayload, decodePlan, packState, testEntry } from './plan.js?v=10';
-import { makeT, noteName } from './i18n.js?v=10';
+import { Audio } from './audio.js?v=12';
+import { COLORS, NOTE_IDS, buildPayload, decodePlan, packState, testEntry } from './plan.js?v=12';
+import { makeT, noteName } from './i18n.js?v=12';
 
 const tg = window.Telegram?.WebApp;
 // Launched from the chat's reply-keyboard button Telegram may pass no initData, so also trust the platform.
@@ -23,31 +23,66 @@ function makeStore() {
     set: (k, v) => { try { localStorage.setItem(k, v); } catch { /* private mode */ } return Promise.resolve(); },
     del: (k) => { try { localStorage.removeItem(k); } catch { /* ignore */ } return Promise.resolve(); },
   };
-  if (!cloud) return ls;
+  if (!cloud) return { ...ls, getBoth: async (k) => [await ls.get(k), null] };
   // never wait more than 2 s for Telegram's cloud: a missing callback must not freeze the session
   const wait = (fn, fallback) => new Promise((ok) => {
     const timer = setTimeout(() => ok(fallback), 2000);
     try { fn((v) => { clearTimeout(timer); ok(v); }); } catch { clearTimeout(timer); ok(fallback); }
   });
-  return {
+  const c = {
     get: (k) => wait((done) => cloud.getItem(k, (err, v) => done(err ? null : v || null)), null),
     set: (k, v) => wait((done) => cloud.setItem(k, v, () => done()), undefined),
     del: (k) => wait((done) => cloud.removeItem(k, () => done()), undefined),
+  };
+  // Both copies: the phone's has no size limit (Telegram's cloud refuses values over 4096 characters,
+  // which a long session can reach), the cloud's follows the person to another phone.
+  return {
+    get: async (k) => (await ls.get(k)) ?? (await c.get(k)),
+    getBoth: async (k) => [await ls.get(k), await c.get(k)],
+    set: async (k, v) => { await ls.set(k, v); await c.set(k, v); },
+    del: async (k) => { await ls.del(k); await c.del(k); },
   };
 }
 const keyState = (sid) => `pp2_${sid}`;
 const keySent = (sid) => `pp2sent_${sid}`;
 const KEY_PENDING = 'pp2_pending';
-const save = () => { lastSave = Date.now(); return store.set(keyState(plan.sid), JSON.stringify(state)); };
+const AUTO_SEND_S = 4; // seconds the result stays on screen before it is sent
+const KEY_SENTLOG = 'pp2_sentlog'; // sessions sent from this phone: their data is kept until it is old
+const save = () => { lastSave = Date.now(); state.sv = lastSave; return store.set(keyState(plan.sid), JSON.stringify(state)); };
+
+async function loadState(sid) {
+  let best = null;
+  for (const raw of await store.getBoth(keyState(sid))) {
+    try {
+      const v = raw ? JSON.parse(raw) : null;
+      if (v && (!best || (v.sv || 0) > (best.sv || 0))) best = v;
+    } catch { /* a broken copy: the other one is used */ }
+  }
+  return best;
+}
+
+async function listGet(key) {
+  try { return JSON.parse((await store.get(key)) || '[]'); } catch { return []; }
+}
+
+/** Remember what was sent. The data stays on the phone, so the bot can ask for it again (plan.miss)
+ *  if the message never reached it; only sessions older than the last 30 sent are cleared. */
+async function rememberSent(sids) {
+  const log = (await listGet(KEY_SENTLOG)).filter((s) => !sids.includes(s));
+  log.push(...sids);
+  const drop = log.splice(0, Math.max(0, log.length - 30));
+  for (const sid of drop) await store.del(keyState(sid));
+  await store.set(KEY_SENTLOG, JSON.stringify(log));
+}
 
 async function pendingList() {
-  try { return JSON.parse((await store.get(KEY_PENDING)) || '[]'); } catch { return []; }
+  return listGet(KEY_PENDING);
 }
 async function markPending() {
   const list = await pendingList();
   if (!list.includes(plan.sid)) {
     list.push(plan.sid);
-    await store.set(KEY_PENDING, JSON.stringify(list.slice(-10)));
+    await store.set(KEY_PENDING, JSON.stringify(list.slice(-30)));
   }
 }
 
@@ -417,29 +452,40 @@ async function screenDone() {
         <div class="ornament gold">✦</div>
         <h1>${esc(main ? t('done_title') : t('title_extra'))}</h1>
         <p class="stat">${esc(main ? t('done_pct', { a: pct }) : t('done_extra', { t: mmss(state.trainMs) }))}</p>
-        <p class="hint">${esc(t('done_send'))}</p>
+        <p class="hint" id="auto">${esc(t('done_auto', { s: AUTO_SEND_S }))}</p>
       </div>
       <button class="btn-gold" id="send">${esc(t('send'))}</button>
       <pre id="dev" hidden></pre>
     </main>`;
+  let sending = false;
+  let autoTimer = null;
   const send = async () => {
+    if (sending) return; // the countdown and the button must not send twice
+    sending = true;
+    clearTimeout(autoTimer);
     $('#send').disabled = true;
     const prev = [];
-    for (const sid of await pendingList()) {
+    const miss = Array.isArray(plan.miss) ? plan.miss.map(String) : []; // sessions the bot never received
+    const pending = await pendingList();
+    for (const sid of [...new Set([...pending, ...miss])]) {
       if (sid === plan.sid) continue;
       try {
-        const old = JSON.parse((await store.get(keyState(sid))) || 'null');
-        if (old && !(await store.get(keySent(sid))) && (old.segs?.length || old.te?.length || old.tr?.length)) prev.push(packState(old));
+        const old = await loadState(sid);
+        const unsent = miss.includes(sid) || !(await store.get(keySent(sid)));
+        if (old && unsent && (old.segs?.length || old.te?.length || old.tr?.length)) prev.push(packState(old));
       } catch { /* skip broken */ }
     }
     const ua = inTelegram ? `tg-${tg.platform}-${tg.version}` : 'browser';
     const payload = buildPayload(state, plan.kind, audio.hash, ua, prev);
     window.__payload = payload;
     if (inTelegram) {
+      // only what really fits into this message counts as sent; the rest waits for the next one
+      let sent = [];
+      try { sent = (JSON.parse(payload).prev || []).map((x) => String(x.sid)); } catch { /* none */ }
       await store.set(keySent(plan.sid), '1');
-      for (const p of prev) { await store.set(keySent(p.sid), '1'); await store.del(keyState(p.sid)); }
-      await store.del(keyState(plan.sid));
-      await store.set(KEY_PENDING, '[]');
+      for (const sid of sent) await store.set(keySent(sid), '1');
+      await store.set(KEY_PENDING, JSON.stringify(pending.filter((sid) => sid !== plan.sid && !sent.includes(sid))));
+      await rememberSent([...sent, plan.sid]);
       tg.sendData(payload); // closes the Mini App; the bot receives the data as a message
     } else {
       const dev = $('#dev');
@@ -453,6 +499,16 @@ async function screenDone() {
     tg.MainButton.onClick(send);
     tg.MainButton.show();
   }
+  // send by itself after a short look at the result, so nobody forgets the button
+  let left = AUTO_SEND_S;
+  const tick = () => {
+    if (sending) return;
+    if (left <= 0) { send(); return; }
+    $('#auto').textContent = t('done_auto', { s: left });
+    left -= 1;
+    autoTimer = setTimeout(tick, 1000);
+  };
+  tick();
 }
 
 function route() {
@@ -496,9 +552,9 @@ async function boot() {
     return;
   }
   state = { sid: plan.sid, phase: 'welcome', trainMs: 0, segs: [], seg: -1, demoDone: false, tr: [], te: [], cur: -1, st: 0, ft: 0, done: false };
-  const saved = await store.get(keyState(plan.sid));
+  const saved = await loadState(plan.sid);
   if (saved) {
-    try { Object.assign(state, JSON.parse(saved)); } catch { /* ignore corrupt */ }
+    Object.assign(state, saved);
     state.seg = -1; // the last stretch was cut off when the app closed: it stays marked as interrupted
   }
   route();
