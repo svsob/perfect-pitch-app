@@ -1,8 +1,8 @@
 // Perfect Pitch Mini App (Projektový dizajn): daily training with all seven notes, then a 28-task test.
 // The bot puts the plan into the link; the app plays it and returns the data with Telegram.WebApp.sendData.
-import { Audio } from './audio.js?v=12';
-import { COLORS, NOTE_IDS, buildPayload, decodePlan, packState, testEntry } from './plan.js?v=12';
-import { makeT, noteName } from './i18n.js?v=12';
+import { Audio } from './audio.js?v=13';
+import { COLORS, NOTE_IDS, buildPayload, decodePlan, packState, testEntry } from './plan.js?v=13';
+import { makeT, noteName } from './i18n.js?v=13';
 
 const tg = window.Telegram?.WebApp;
 // Launched from the chat's reply-keyboard button Telegram may pass no initData, so also trust the platform.
@@ -263,13 +263,14 @@ function screenTrain() {
     app.querySelectorAll('.key').forEach((k) => k.classList.remove('correct', 'wrong'));
     let note;
     let repeat = false;
+    // nothing moves on until the note is answered: a note that was played but not answered (all notes
+    // listened to again, the app closed or hidden) comes again, so the guesses follow the plan's order
     const due = state.rq.findIndex((q) => q.due <= state.tr.length);
     if (due >= 0) {
-      note = state.rq.splice(due, 1)[0].n;
+      note = state.rq[due].n;
       repeat = true;
     } else {
       note = seq[state.tp % seq.length];
-      state.tp += 1;
     }
     setOrb('', '', '?');
     $('#prompt').textContent = t(repeat ? 'train_repeat' : 'train_ask');
@@ -287,6 +288,12 @@ function screenTrain() {
     enableKeys(false);
     audio.stopAll(0.05);
     state.tr.push(`${repeat ? 'r' : ''}${note}${resp}${Math.max(0, Math.round(performance.now() - onset)).toString(36)}`);
+    if (repeat) {
+      const k = state.rq.findIndex((q) => q.n === note);
+      if (k >= 0) state.rq.splice(k, 1);
+    } else {
+      state.tp += 1;
+    }
     keyEl(note).classList.add('correct');
     const my = run;
     if (right) {
